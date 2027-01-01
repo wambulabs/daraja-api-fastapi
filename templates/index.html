@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>FastAPI Daraja | WambuLabs</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-100 text-slate-900 min-h-screen">
+<header class="bg-slate-950 text-white">
+    <div class="max-w-6xl mx-auto px-6 py-6">
+        <p class="text-emerald-400 font-bold">WambuLabs</p>
+        <h1 class="text-2xl font-bold">FastAPI Daraja Integration</h1>
+        <p class="text-slate-400 text-sm mt-1">M-Pesa Sandbox</p>
+    </div>
+</header>
+<main class="max-w-6xl mx-auto p-6 space-y-6">
+    <section class="bg-white rounded-xl shadow-sm border p-6">
+        <h2 class="text-xl font-bold mb-5">M-Pesa STK Push</h2>
+        {% if not configured %}
+        <p class="bg-amber-50 text-amber-800 p-4 rounded-lg mb-4">
+            Configure your sandbox credentials and callback URL.
+        </p>
+        {% endif %}
+        <form method="post" action="/payments"
+              onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Sending STK Push...'">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="request_id" value="{{ request_id }}">
+            <div class="grid md:grid-cols-3 gap-4">
+                <label class="block text-sm font-medium">
+                    Phone number
+                    <input name="phone" required placeholder="0712345678"
+                           class="block w-full border rounded-lg p-3 mt-1">
+                </label>
+                <label class="block text-sm font-medium">
+                    Amount (KES)
+                    <input name="amount" type="number" min="1" max="1000"
+                           value="1" required
+                           class="block w-full border rounded-lg p-3 mt-1">
+                </label>
+                <label class="block text-sm font-medium">
+                    Account reference
+                    <input name="reference" maxlength="12"
+                           value="WAMBULABS" required
+                           class="block w-full border rounded-lg p-3 mt-1">
+                </label>
+            </div>
+            <button {% if not configured %}disabled{% endif %}
+                    class="mt-5 bg-emerald-600 text-white font-semibold px-6 py-3 rounded-lg disabled:opacity-40">
+                Send STK Push
+            </button>
+        </form>
+    </section>
+
+    <section class="bg-white rounded-xl border shadow-sm p-6">
+        <div class="flex justify-between items-center mb-5">
+            <h2 class="text-xl font-bold">Payment history</h2>
+            <a href="/" class="text-emerald-700 font-medium">Refresh</a>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full text-sm text-left">
+                <thead class="bg-slate-50">
+                    <tr>
+                        <th class="p-3">Phone</th>
+                        <th class="p-3">Amount</th>
+                        <th class="p-3">Status</th>
+                        <th class="p-3">Callback</th>
+                        <th class="p-3">Reported receipt</th>
+                        <th class="p-3">Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for p in payments %}
+                    <tr class="border-b">
+                        <td class="p-3">{{ p.phone }}</td>
+                        <td class="p-3">KES {{ p.amount }}</td>
+                        <td class="p-3 font-semibold">{{ p.status }}</td>
+                        <td class="p-3">
+                            {{ p.callback_code if p.callback_code is not none else "Waiting" }}
+                        </td>
+                        <td class="p-3">{{ p.receipt or "-" }}</td>
+                        <td class="p-3">
+                            {% if p.can_query and p.status != "confirmed" %}
+                            <form method="post" action="/payments/{{ p.id }}/query"
+                                  onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Checking...'">
+                                <input type="hidden" name="csrf" value="{{ csrf }}">
+                                <button class="text-emerald-700 font-semibold">
+                                    Check status
+                                </button>
+                            </form>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% else %}
+                    <tr>
+                        <td colspan="6" class="p-8 text-center text-slate-500">
+                            No payments yet.
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <p class="text-xs text-slate-500 mt-4">
+            Callback receipts are reported evidence.
+            Confirmation requires a matching authenticated provider query.
+        </p>
+    </section>
+    <footer class="text-center text-sm text-slate-500">
+        WambuLabs &middot; FastAPI &middot; SQLite &middot; Safaricom Daraja
+    </footer>
+</main>
+</body>
+</html>
