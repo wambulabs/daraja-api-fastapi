@@ -60,6 +60,31 @@ def initialize():
         """)
 
 
+        columns = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(payments)")
+        }
+
+        for column in (
+            "provider_message",
+            "callback_message",
+            "query_message",
+        ):
+            if column not in columns:
+                db.execute(
+                    f"ALTER TABLE payments ADD COLUMN {column} TEXT"
+                )
+
+        # Repair historical transactions with a known failure result.
+        db.execute("""
+            UPDATE payments
+            SET status = 'failed',
+                query_message = 'Insufficient balance (result code 1)'
+            WHERE status IN ('pending', 'unknown')
+              AND query_code = 1
+        """)
+
+
 def normalize_phone(value):
     value = value.strip().removeprefix("+")
     if re.fullmatch(r"0[17]\d{8}", value):
@@ -143,8 +168,92 @@ def password_fields():
     }
 
 
+FAILURE_MESSAGES = {
+    "1": "Insufficient balance",
+    "1032": "Payment cancelled by user",
+    "1037": "Payment request timed out",
+    "2001": "Invalid M-Pesa PIN",
+}
+
+def result_message(code):
+    code = str(code)
+
+    if code == "0":
+        return "Payment successful"
+
+    if code in FAILURE_MESSAGES:
+        return FAILURE_MESSAGES[code]
+
+    if re.fullmatch(r"[0-9]{1,9}", code):
+        return f"Provider result code {code}; check status"
+
+    return "Unrecognized provider result"
+
+
+def safe_provider_message(result, status=None):
+    if not isinstance(result, dict):
+        result = {}
+
+    parts = []
+
+    if status is not None:
+        parts.append(f"HTTP {status}")
+
+    for key in ("errorCode", "ResponseCode", "ResultCode"):
+        value = str(result.get(key, ""))
+
+        if re.fullmatch(r"[0-9]{1,12}", value):
+            parts.append(f"{key}: {value}")
+
+    description = " ".join(
+        str(result.get(key, ""))
+        for key in (
+            "errorMessage",
+            "ResponseDescription",
+            "ResultDesc",
+        )
+    ).lower()
+
+    # Never persist arbitrary upstream text or credentials.
+    known_messages = (
+        ("transaction is being processed", "Transaction is being processed"),
+        ("another transaction", "Another transaction is in progress"),
+        ("insufficient", "Insufficient balance"),
+        ("invalid access token", "Invalid access token"),
+        ("invalid shortcode", "Invalid shortcode"),
+        ("invalid password", "Invalid provider password"),
+        ("invalid phone", "Invalid phone number"),
+        ("invalid timestamp", "Invalid timestamp"),
+        ("rate limit", "Provider rate limit reached"),
+        ("too many requests", "Too many requests"),
+        ("cancelled", "Payment cancelled"),
+        ("canceled", "Payment cancelled"),
+        ("timeout", "Provider timeout"),
+        ("internal server error", "Provider internal server error"),
+    )
+
+    for pattern, message in known_messages:
+        if pattern in description:
+            parts.append(message)
+            break
+
+    return " | ".join(parts) or "Unrecognized provider response"
+
+
+class ProviderError(Exception):
+    def __init__(self, message, rejected=False):
+        super().__init__(message)
+        self.rejected = rejected
+
+
 def provider_post(path, payload):
-    token = oauth()
+    try:
+        token = oauth()
+    except (httpx.HTTPError, ValueError, KeyError):
+        raise ProviderError(
+            "OAuth failed before payment submission",
+            rejected=True,
+        ) from None
 
     with httpx.Client(timeout=30, follow_redirects=False) as client:
         response = client.post(
@@ -152,11 +261,21 @@ def provider_post(path, payload):
             headers={"Authorization": f"Bearer {token}"},
             json=payload,
         )
-        response.raise_for_status()
-        result = response.json()
+        try:
+            result = response.json()
+        except ValueError:
+            result = {}
 
-        if not isinstance(result, dict):
-            raise ValueError("Invalid provider response.")
+        if not response.is_success:
+            raise ProviderError(
+                safe_provider_message(result, response.status_code),
+                rejected=response.status_code in (
+                    400, 401, 403, 404, 422, 429
+                ),
+            )
+
+        if not isinstance(result, dict) or not result:
+            raise ProviderError("Invalid or empty provider response")
 
         return result
 
@@ -197,6 +316,9 @@ def dashboard(request: Request):
             "receipt": row["receipt"],
             "callback_code": row["callback_code"],
             "query_code": row["query_code"],
+            "provider_message": row["provider_message"],
+            "callback_message": row["callback_message"],
+            "query_message": row["query_message"],
             "can_query": bool(row["checkout_id"]),
         })
 
@@ -293,12 +415,22 @@ def initiate(
         merchant = result.get("MerchantRequestID")
         checkout = result.get("CheckoutRequestID")
 
-        if (
-            str(result.get("ResponseCode")) != "0"
-            or not provider_id(merchant)
-            or not provider_id(checkout)
-        ):
-            raise ValueError("Uncertain initiation response.")
+        response_code = str(result.get("ResponseCode", ""))
+
+        if response_code != "0":
+            raise ProviderError(
+                safe_provider_message(result),
+                rejected=(
+                    bool(re.fullmatch(r"[0-9]{1,12}", response_code))
+                    and not merchant
+                    and not checkout
+                ),
+            )
+
+        if not provider_id(merchant) or not provider_id(checkout):
+            raise ProviderError(
+                "Provider accepted request but returned invalid identifiers"
+            )
 
         with closing(connect()) as db, db:
             db.execute("""
@@ -308,12 +440,36 @@ def initiate(
                 WHERE id = ? AND status = 'submitting'
             """, (merchant, checkout, payment_id))
 
-    except (httpx.HTTPError, ValueError, KeyError, sqlite3.IntegrityError):
+    except (
+        ProviderError,
+        httpx.HTTPError,
+        ValueError,
+        KeyError,
+        sqlite3.IntegrityError,
+    ) as exc:
+        rejected = isinstance(exc, ProviderError) and exc.rejected
+
+        if isinstance(exc, ProviderError):
+            message = str(exc)
+        elif isinstance(exc, httpx.TimeoutException):
+            message = "Provider request timed out; outcome unknown"
+        elif isinstance(exc, httpx.HTTPError):
+            message = "Provider communication failed; outcome unknown"
+        elif isinstance(exc, sqlite3.IntegrityError):
+            message = "Provider identifier conflict; outcome unknown"
+        else:
+            message = "Invalid provider response; outcome unknown"
+
         with closing(connect()) as db, db:
             db.execute("""
-                UPDATE payments SET status = 'unknown'
+                UPDATE payments
+                SET status = ?, provider_message = ?
                 WHERE id = ? AND status = 'submitting'
-            """, (payment_id,))
+            """, (
+                "rejected" if rejected else "unknown",
+                message,
+                payment_id,
+            ))
 
     return redirect_home()
 
@@ -361,16 +517,32 @@ def query(payment_id: str, request: Request, csrf: str = Form(...)):
         with closing(connect()) as db, db:
             db.execute("""
                 UPDATE payments
-                SET query_code = ?, status = ?
-                WHERE id = ? AND status IN ('pending', 'unknown')
+                SET query_code = ?, status = ?,
+                    query_message = ?
+                WHERE id = ?
+                  AND status IN ('pending', 'unknown', 'failed')
             """, (
                 int(code),
-                "confirmed" if code == "0" else "pending",
+                (
+                    "confirmed" if code == "0"
+                    else "failed" if code in FAILURE_MESSAGES
+                    else payment["status"]
+                ),
+                result_message(code),
                 payment_id,
             ))
 
-    except (httpx.HTTPError, ValueError, KeyError):
-        raise HTTPException(502, "Unable to verify payment status.")
+    except (ProviderError, httpx.HTTPError, ValueError, KeyError) as exc:
+        message = (
+            str(exc) if isinstance(exc, ProviderError)
+            else "Unable to verify payment status; try checking later"
+        )
+
+        with closing(connect()) as db, db:
+            db.execute("""
+                UPDATE payments SET query_message = ?
+                WHERE id = ? AND status != 'confirmed'
+            """, (message, payment_id))
 
     return redirect_home()
 
@@ -440,8 +612,14 @@ async def callback(token: str, request: Request):
     with closing(connect()) as db, db:
         db.execute("""
             UPDATE payments
-            SET callback_code = ?, receipt = ?
+            SET callback_code = ?, receipt = ?,
+                callback_message = ?
             WHERE id = ? AND callback_code IS NULL
-        """, (int(code), receipt, payment["id"]))
+        """, (
+            int(code),
+            receipt,
+            result_message(code),
+            payment["id"],
+        ))
 
     return {"ResultCode": 0, "ResultDesc": "Accepted"}

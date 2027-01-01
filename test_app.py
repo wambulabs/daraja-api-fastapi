@@ -142,3 +142,109 @@ def test_payment_flow(monkeypatch):
     with module.closing(module.connect()) as db:
         row = db.execute("SELECT * FROM payments").fetchone()
         assert row["status"] == "confirmed"
+
+@pytest.mark.parametrize("error, expected", [
+    (module.ProviderError("HTTP 400", rejected=True), "rejected"),
+    (module.ProviderError("HTTP 500"), "unknown"),
+    (module.httpx.ReadTimeout("timeout"), "unknown"),
+])
+def test_submission_errors(monkeypatch, error, expected):
+    import uuid
+
+    monkeypatch.setattr(module, "configured", lambda: True)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(module, "provider_post", fail)
+
+    response = TestClient(module.app).post("/payments", data={
+        "csrf": module.CSRF_TOKEN,
+        "request_id": str(uuid.uuid4()),
+        "phone": "0712345678",
+        "amount": "1",
+        "reference": "TEST",
+    })
+
+    assert response.status_code == 200
+
+    with module.closing(module.connect()) as db:
+        row = db.execute("SELECT * FROM payments").fetchone()
+
+    assert row["status"] == expected
+    assert row["provider_message"]
+
+
+@pytest.mark.parametrize("code, expected", [
+    ("0", "confirmed"),
+    ("1", "failed"),
+    ("1032", "failed"),
+    ("1037", "failed"),
+    ("2001", "failed"),
+    ("9999", "pending"),
+])
+def test_query_result_states(monkeypatch, code, expected):
+    import uuid
+
+    monkeypatch.setattr(module, "configured", lambda: True)
+
+    def provider(path, payload):
+        return {
+            "ResponseCode": "0",
+            "MerchantRequestID": "merchant-test",
+            "CheckoutRequestID": "checkout-test",
+            "ResultCode": code,
+        }
+
+    monkeypatch.setattr(module, "provider_post", provider)
+
+    client = TestClient(module.app)
+
+    client.post("/payments", data={
+        "csrf": module.CSRF_TOKEN,
+        "request_id": str(uuid.uuid4()),
+        "phone": "0712345678",
+        "amount": "1",
+        "reference": "TEST",
+    })
+
+    with module.closing(module.connect()) as db:
+        row = db.execute("SELECT * FROM payments").fetchone()
+
+    response = client.post(
+        f"/payments/{row['id']}/query",
+        data={"csrf": module.CSRF_TOKEN},
+    )
+
+    assert response.status_code == 200
+
+    with module.closing(module.connect()) as db:
+        row = db.execute("SELECT * FROM payments").fetchone()
+
+    assert row["status"] == expected
+    assert row["query_message"]
+
+
+def test_provider_message_does_not_expose_secrets():
+    message = module.safe_provider_message({
+        "errorCode": "500.001",
+        "errorMessage": "Secret token ABC123",
+    }, 500)
+
+    assert "ABC123" not in message
+    assert "HTTP 500" in message
+
+
+def test_initialize_is_repeatable():
+    module.initialize()
+    module.initialize()
+
+    with module.closing(module.connect()) as db:
+        columns = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(payments)")
+        }
+
+    assert "provider_message" in columns
+    assert "callback_message" in columns
+    assert "query_message" in columns

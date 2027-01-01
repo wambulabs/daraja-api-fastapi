@@ -74,9 +74,37 @@
                     <tr class="border-b">
                         <td class="p-3">{{ p.phone }}</td>
                         <td class="p-3">KES {{ p.amount }}</td>
-                        <td class="p-3 font-semibold">{{ p.status }}</td>
+                        <td class="p-3">
+                            <span class="inline-flex rounded-full px-3 py-1 font-semibold
+                                {% if p.status == 'confirmed' %}
+                                bg-emerald-100 text-emerald-800
+                                {% elif p.status in ['failed', 'rejected'] %}
+                                bg-red-100 text-red-800
+                                {% elif p.status == 'unknown' %}
+                                bg-amber-100 text-amber-800
+                                {% else %}
+                                bg-blue-100 text-blue-800
+                                {% endif %}">
+                                {{ p.status | capitalize }}
+                            </span>
+                            {% if p.provider_message %}
+                            <p class="mt-2 text-xs text-slate-600">
+                                {{ p.provider_message }}
+                            </p>
+                            {% endif %}
+                            {% if p.query_message %}
+                            <p class="mt-2 text-xs text-slate-600">
+                                {{ p.query_message }}
+                            </p>
+                            {% endif %}
+                        </td>
                         <td class="p-3">
                             {{ p.callback_code if p.callback_code is not none else "Waiting" }}
+                            {% if p.callback_message %}
+                            <p class="mt-1 text-xs text-slate-600">
+                                {{ p.callback_message }}
+                            </p>
+                            {% endif %}
                         </td>
                         <td class="p-3">{{ p.receipt or "-" }}</td>
                         <td class="p-3">
@@ -104,6 +132,7 @@
         <p class="text-xs text-slate-500 mt-4">
             Callback receipts are reported evidence.
             Confirmation requires a matching authenticated provider query.
+            Unknown submissions must not be automatically retried.
         </p>
     </section>
     <footer class="text-center text-sm text-slate-500">

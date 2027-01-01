@@ -110,3 +110,20 @@ Never commit .env, payment databases or real credentials.
 ## License
 
 MIT - WambuLabs
+
+## Payment status and troubleshooting
+
+- **Pending:** Daraja accepted the STK Push.
+- **Rejected:** An explicit submission rejection was received,
+  or authentication failed before submission.
+- **Failed:** A matching authenticated query returned a recognized
+  unsuccessful result code.
+- **Confirmed:** A matching authenticated query returned result code 0.
+- **Unknown:** Submission outcome could not be established.
+
+Provider diagnostics use controlled messages rather than raw responses.
+Unknown submissions must not be automatically retried.
+Unrecognized query result codes retain the previous payment status.
+
+Existing SQLite databases are upgraded by calling `initialize()`.
+Back up the database before upgrading and stop both application servers.
